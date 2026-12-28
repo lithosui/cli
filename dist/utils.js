@@ -1,0 +1,166 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import readline from 'node:readline';
+import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const getProjectRoot = (startDir = process.cwd()) => {
+    let currentDir = startDir;
+    while (currentDir !== path.parse(currentDir).root) {
+        if (fs.existsSync(path.join(currentDir, 'lithos.json')) || fs.existsSync(path.join(currentDir, 'package.json'))) {
+            return currentDir;
+        }
+        currentDir = path.dirname(currentDir);
+    }
+    return startDir;
+};
+const DEFAULT_CONFIG = {
+    aliases: {
+        components: './src/components/ui',
+        blocks: './src/components/blocks',
+        templates: './src/components/templates',
+        utils: './src/utils',
+        core: './src/core',
+    },
+    css: './src/index.css',
+};
+export const getConfig = () => {
+    const root = getProjectRoot();
+    const configPath = path.join(root, 'lithos.json');
+    if (fs.existsSync(configPath)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+            return { ...DEFAULT_CONFIG, ...parsed, aliases: { ...DEFAULT_CONFIG.aliases, ...(parsed.aliases || {}) } };
+        }
+        catch {
+            console.warn('⚠️ Could not parse lithos.json. Using defaults.');
+        }
+    }
+    // If no config and no src folder, fallback to root
+    if (!fs.existsSync(path.join(root, 'src'))) {
+        return {
+            aliases: {
+                components: './components/ui',
+                blocks: './components/blocks',
+                templates: './components/templates',
+                utils: './utils',
+                core: './core',
+            },
+            css: './index.css',
+        };
+    }
+    return DEFAULT_CONFIG;
+};
+export const fetchFile = async (url) => {
+    // Prefer local development source file if it exists in the repo
+    try {
+        const urlPath = new URL(url).pathname;
+        const match = urlPath.match(/\/src\/(.+)$/);
+        if (match && match[1]) {
+            const localFile = path.resolve(__dirname, '../../src', match[1]);
+            if (fs.existsSync(localFile)) {
+                return fs.readFileSync(localFile, 'utf8');
+            }
+        }
+    }
+    catch {
+        // fallback to remote fetch
+    }
+    const response = await fetch(url);
+    if (!response.ok) {
+        throw new Error(`Failed to fetch ${url}: ${response.statusText}`);
+    }
+    return response.text();
+};
+export const getLocalDestination = (repoPath, config) => {
+    const root = getProjectRoot();
+    // repoPath is like "components/ui/Button.tsx" or "utils/cn.ts"
+    if (repoPath.startsWith('components/ui/')) {
+        return path.join(root, config.aliases.components, repoPath.replace('components/ui/', ''));
+    }
+    if (repoPath.startsWith('components/blocks/')) {
+        return path.join(root, config.aliases.blocks, repoPath.replace('components/blocks/', ''));
+    }
+    if (repoPath.startsWith('components/templates/')) {
+        return path.join(root, config.aliases.templates || './src/components/templates', repoPath.replace('components/templates/', ''));
+    }
+    if (repoPath.startsWith('utils/')) {
+        return path.join(root, config.aliases.utils, repoPath.replace('utils/', ''));
+    }
+    if (repoPath.startsWith('core/')) {
+        return path.join(root, config.aliases.core, repoPath.replace('core/', ''));
+    }
+    return path.join(root, repoPath);
+};
+const stripExt = (p) => p.replace(/\.tsx?$/, '');
+export const rewriteImports = (content, sourceRepoPath, requires, config) => {
+    let rewritten = content;
+    const sourceLocalDest = getLocalDestination(sourceRepoPath, config);
+    const sourceLocalDir = path.dirname(sourceLocalDest);
+    const sourceRepoDir = path.dirname(sourceRepoPath);
+    for (const req of requires) {
+        if (!req.endsWith('.ts') && !req.endsWith('.tsx')) {
+            // It's an npm package, don't rewrite
+            continue;
+        }
+        // 1. Calculate the exact relative string used in the original source code
+        let originalRelative = path.relative(sourceRepoDir, req);
+        // Convert Windows backslashes to forward slashes for import strings
+        originalRelative = originalRelative.split(path.sep).join('/');
+        if (!originalRelative.startsWith('.')) {
+            originalRelative = './' + originalRelative;
+        }
+        const originalImportStr = stripExt(originalRelative);
+        // 2. Calculate the new relative string based on the user's config
+        const reqLocalDest = getLocalDestination(req, config);
+        let newRelative = path.relative(sourceLocalDir, reqLocalDest);
+        newRelative = newRelative.split(path.sep).join('/');
+        if (!newRelative.startsWith('.')) {
+            newRelative = './' + newRelative;
+        }
+        const newImportStr = stripExt(newRelative);
+        // 3. String replace
+        // We use a simple replace. To be safe we could use a regex that matches quotes, but literal is fine.
+        rewritten = rewritten.split(`'${originalImportStr}'`).join(`'${newImportStr}'`);
+        rewritten = rewritten.split(`"${originalImportStr}"`).join(`"${newImportStr}"`);
+    }
+    return rewritten;
+};
+export const ensureDir = (filePath) => {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+};
+export const promptUser = (question) => {
+    const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout,
+    });
+    return new Promise((resolve) => {
+        rl.question(question, (answer) => {
+            rl.close();
+            resolve(answer.toLowerCase() === 'y' || answer === '');
+        });
+    });
+};
+export const getPackageManager = () => {
+    const root = getProjectRoot();
+    if (fs.existsSync(path.join(root, 'pnpm-lock.yaml')))
+        return 'pnpm';
+    if (fs.existsSync(path.join(root, 'yarn.lock')))
+        return 'yarn';
+    if (fs.existsSync(path.join(root, 'bun.lockb')))
+        return 'bun';
+    return 'npm';
+};
+export const installDependencies = (deps, isDev = false) => {
+    if (deps.length === 0)
+        return;
+    const pm = getPackageManager();
+    const command = `${pm} ${pm === 'npm' ? 'install' : 'add'} ${isDev ? '-D ' : ''}${deps.join(' ')}`;
+    console.log(`> ${command}`);
+    execSync(command, { stdio: 'inherit', cwd: getProjectRoot() });
+};
